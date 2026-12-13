@@ -174,6 +174,44 @@ Self-test of this script from the repository, scripted upstream, no model calls:
 - **main `7a971fd1`:** `single`, `chain`, `parallel` and `bare-name` with tool search on, and `single` with it off, all pass. Every rendered reference names the registered `mcp__oc__…` tool.
 - **Before #1478 (`c6ec3a92`):** `single` with tool search on fails as expected: no MCP call, and the inner CLI replaces the reference with `Tool references removed`.
 
+## Auto mode's server-side classifier review (x-squadron fork)
+
+`PROBE_PROFILE=<profile id> bun scripts/e2e-claude-code-server-classifier.mjs`
+starts Meridian in-process with its own session store and drives the real
+`claude` CLI through it in auto mode for four resumed turns. The client
+authenticates as a meridian-gate user does (`ANTHROPIC_API_KEY` and
+`ANTHROPIC_BASE_URL`) against a recording relay that pins `PROBE_PROFILE`, the
+one profile the run may bill. It uses the live Meridian config directory, so
+its requests appear in that instance's telemetry.
+- **Assertions:** every main request carries the `dangerous-tool-use-*` beta
+  and `safeguards`; every client tool call, including two parallel ones, comes
+  back with a verdict in `delta.safeguard_results`; no client debug log has
+  `server_no_result` and no local classifier request reaches Meridian; every
+  main request after the first resumes the conversation.
+- **Enforcement:** the relay adds a `hard_deny` rule to the context in flight,
+  so the client cannot show it to the model and the model makes the call. It
+  must come back `flagged`, be refused by the client, leave no side effect, and
+  the turn must still end normally. The rule text carries `'`, `$(…)`,
+  backticks and `;`, which must not run on the proxy host: the context reaches
+  the CLI through the SDK process gate's sourced shell file.
+
+Recorded 2026-12-13 on Linux x64 with Claude Code 2.1.346, Bun 1.4.3, Node
+25.9.0, model `sonnet`, one `oauth-token` subscription profile:
+- **Before (main `cf1b134`, an earlier draft of this script):** every turn
+  logged `server_no_result` and fell back to billed classifier requests; 4 of 7
+  main requests carried the context, no tool call had a verdict, and 4 local
+  classifier requests reached Meridian.
+- **After:** all checks pass. 8 of 8 main requests carried the context, 5 of 5
+  tool calls came back with a verdict, the review-only call came back
+  `flagged` and was refused, no probe file appeared, and 7 of 7 follow-up
+  requests resumed with cache at 98 to 100%.
+- **Fallback path:** `PROBE_PROFILE=<profile id> bun scripts/e2e-claude-code-auto-mode.mjs`
+  (pinned to `CLAUDE_CODE_AUTO_MODE_SERVER=0`) passes. The client warns that
+  the variable stops working after February 16, 2027.
+
+Not covered: meridian-gate and its Tailscale hop (they forward headers and body
+unchanged), non-`oauth-token` profiles, and non-streaming responses.
+
 ## Asynchronous JSON store and SQLite transaction parity (#1220)
 
 Run the isolated `proxy-session-store-locking`, `priority-session-store`,

@@ -14,7 +14,7 @@ import { progressBody, PROGRESS_WORK } from "./fixtures/claude-code-progress"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { assistantMessage, messageStart, textBlockStart, textDelta, toolUseBlockStart, inputJsonDelta, blockStop, messageDelta, messageStop, parseSSE, resolveMockSdkSessionId } from "./helpers"
+import { assistantMessage, messageStart, textBlockStart, textDelta, toolUseBlockStart, inputJsonDelta, blockStop, messageDelta, messageStop, parseSSE, resolveMockSdkSessionId, streamEvent } from "./helpers"
 
 interface LifecycleResourceSnapshot {
   locator: { sessionId: string }
@@ -605,6 +605,65 @@ describe("Integration: passthrough early stop", () => {
       { type: "tool_result", tool_use_id: "queued-stream-tool", content: "X" },
       { type: "text", text: "also summarize it" },
     ])
+  })
+
+  describe("auto mode's server-side verdicts", () => {
+    const verdicts = [{
+      type: "dangerous_tool_use",
+      status: { type: "available", tool_uses: { "verdict-stream-tool": { type: "evaluated", outcome: "flagged" } } },
+    }]
+    const toolTurnMessages = (delta: Record<string, unknown>) => [
+      messageStart("msg_verdict_stream"),
+      toolUseBlockStart(0, "read", "verdict-stream-tool"),
+      inputJsonDelta(0, '{"file_path":"x"}'),
+      blockStop(0),
+      streamEvent({ type: "message_delta", delta, usage: { output_tokens: 30 } }),
+      assistantMessage([{ type: "tool_use", id: "verdict-stream-tool", name: "read", input: { file_path: "x" } }]),
+      userDenyMessage("verdict-stream-tool"),
+    ]
+    const request = {
+      model: "claude-sonnet-4-5", max_tokens: 400, stream: true, tools: [READ_TOOL],
+      messages: [{ role: "user", content: "read x" }],
+    }
+
+    it("stream: the tool_use terminal delta carries the upstream verdicts for the call the client gets", async () => {
+      mockMessages = toolTurnMessages({ stop_reason: "tool_use", stop_sequence: null, safeguard_results: verdicts })
+      const response = await postClaudeCode(app, request, `verdict-stream-${TEST_RUN_ID}`)
+      expect(response.status).toBe(200)
+      const events = parseSSE(await response.text())
+      const toolStart = events.find(e => e.event === "content_block_start")
+      expect((toolStart?.data.content_block as { id: string }).id).toBe("verdict-stream-tool")
+      const deltas = events.filter(e => e.event === "message_delta")
+      expect(deltas).toHaveLength(1)
+      expect(deltas[0]!.data.delta).toEqual({ stop_reason: "tool_use", stop_sequence: null, safeguard_results: verdicts })
+    })
+
+    it("stream: a text turn's own terminal delta keeps its verdicts, once", async () => {
+      const none = [{ type: "dangerous_tool_use", status: { type: "available", tool_uses: {} } }]
+      mockMessages = [
+        messageStart("msg_verdict_text"),
+        textBlockStart(0),
+        textDelta(0, "nothing to run"),
+        blockStop(0),
+        streamEvent({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null, safeguard_results: none }, usage: { output_tokens: 5 } }),
+        messageStop(),
+        assistantMessage([{ type: "text", text: "nothing to run" }]),
+      ]
+      const response = await postClaudeCode(app, request, `verdict-text-${TEST_RUN_ID}`)
+      expect(response.status).toBe(200)
+      const deltas = parseSSE(await response.text()).filter(e => e.event === "message_delta")
+      expect(deltas).toHaveLength(1)
+      expect(deltas[0]!.data.delta).toEqual({ stop_reason: "end_turn", stop_sequence: null, safeguard_results: none })
+    })
+
+    it("stream: no verdict is invented when upstream sent none", async () => {
+      mockMessages = toolTurnMessages({ stop_reason: "tool_use", stop_sequence: null })
+      const response = await postClaudeCode(app, request, `verdict-none-${TEST_RUN_ID}`)
+      expect(response.status).toBe(200)
+      const deltas = parseSSE(await response.text()).filter(e => e.event === "message_delta")
+      expect(deltas).toHaveLength(1)
+      expect(deltas[0]!.data.delta).toEqual({ stop_reason: "tool_use", stop_sequence: null })
+    })
   })
 
   it("non-stream: forks every repeated checkpoint resume so delivered results replace deny tails", async () => {
