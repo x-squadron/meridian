@@ -165,6 +165,7 @@ import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
 import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
+import { attachSafeguardResults, mergeSafeguardResults, safeguardResultsOf, safeguardReviewEnv, safeguardReviewFromRequest } from "./safeguards"
 import { authKeepaliveTargets, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, type ResolvedProfile } from "./profiles"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
@@ -3021,7 +3022,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the CLI to 5 minutes for these requests. Any other request may ask
         // for the same pin with x-meridian-cache-ttl (cacheTtl.ts).
         const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : requestedCacheTtlEnv
-        const envOverrides = cacheTtlEnv
+        let envOverrides = cacheTtlEnv
           ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
@@ -3109,6 +3110,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         // Overlay profile-specific env vars (e.g. CLAUDE_CONFIG_DIR for multi-account)
         const profileEnv = { ...sdkModelDefaults, ...cleanEnv, ...profile.env }
+        // Auto mode's server-side classifier review (safeguards.ts). The CLI
+        // builds the upstream request, so the client's beta and context ride
+        // in its env, merged with what it would otherwise inherit.
+        const safeguardEnv = safeguardReviewEnv(
+          safeguardReviewFromRequest(c.req.header("anthropic-beta"), body),
+          { ...profileEnv, ...envOverrides },
+        )
+        if (safeguardEnv.kind === "env") {
+          envOverrides = { ...envOverrides, ...safeguardEnv.env }
+          claudeLog("safeguards.forwarded", {
+            requestId: requestMeta.requestId,
+            beta: "ANTHROPIC_BETAS" in safeguardEnv.env,
+            context: "CLAUDE_CODE_EXTRA_BODY" in safeguardEnv.env,
+          })
+        } else if (safeguardEnv.kind === "skipped") {
+          claudeLog("safeguards.skipped", { requestId: requestMeta.requestId, reason: safeguardEnv.reason })
+          plog(`[PROXY] ${requestMeta.requestId} auto-mode review not forwarded (${safeguardEnv.reason}); the client will classify locally`)
+        }
         // The Sonnet the SDK will actually serve (query.ts spreads the explicit
         // pin last). Plain `sonnet` on Sonnet 5+ has a native 1M window, so the
         // replay budget must not assume 200k from the alias alone (#1212).
@@ -6203,6 +6222,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // terminal delta leaves the proxy, and it leaves last, once the
             // turn's real stop_reason is known.
             let pendingTerminalDelta: Uint8Array | null = null
+            // Auto mode's per-call verdicts (safeguards.ts), pooled from every
+            // upstream message_delta so a terminal delta written here still
+            // carries them. Never invented: undefined until one arrives.
+            let safeguardResults: unknown
+            const safeguardResultsDelta = (): { safeguard_results?: unknown } =>
+              safeguardResults === undefined ? {} : { safeguard_results: safeguardResults }
+            // The upstream event behind pendingTerminalDelta, re-encoded when it
+            // is sent so verdicts pooled after it arrived still ride on it.
+            let pendingTerminalDeltaEvent: unknown = null
             // The turn budget the LAST SDK attempt asked for. attemptMaxTurns
             // is attempt-local; the outer catch (recovery predicates) needs
             // the final value.
@@ -6230,10 +6258,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const payload = stopReasonOverride
                 ? encoder.encode(`event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
-                    delta: { stop_reason: stopReasonOverride, stop_sequence: null },
+                    delta: { stop_reason: stopReasonOverride, stop_sequence: null, ...safeguardResultsDelta() },
                     usage: { output_tokens: lastUsage?.output_tokens ?? 0 },
                   })}\n\n`)
-                : pendingTerminalDelta
+                : pendingTerminalDeltaEvent !== null && safeguardResults !== undefined
+                  ? encoder.encode(`event: message_delta\ndata: ${JSON.stringify(attachSafeguardResults(pendingTerminalDeltaEvent, safeguardResults))}\n\n`)
+                  : pendingTerminalDelta
               if (!payload) return
               if (enqueueTerminalDelta(payload, "terminal_message_delta")) eventsForwarded += 1
             }
@@ -6454,7 +6484,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (messageStartEmitted) {
                 flushOpenClientBlocks("handler_error", observeStreamFailure)
                 enqueueTerminalDelta(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({
-                  type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null },
+                  type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null, ...safeguardResultsDelta() },
                   usage: { output_tokens: lastUsage?.output_tokens ?? 0 },
                 })}\n\n`), "handler_error_message_delta")
               }
@@ -7138,12 +7168,17 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Strip SDK-only fields (context_management on message_delta) that stock
                     // Anthropic clients crash on — the real API never returns them (#525).
                     stripNonStandardStreamFields(event)
+                    if (eventType === "message_delta") {
+                      safeguardResults = mergeSafeguardResults(safeguardResults, safeguardResultsOf(event))
+                      attachSafeguardResults(event, safeguardResults)
+                    }
                     const payload = encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify(event)}\n\n`)
                     if (eventType === "message_delta") {
                       // Withheld, not dropped — see sendTerminalDelta. Every
                       // path that ends the turn flushes it, so the client still
                       // gets exactly one, after any recovered content.
                       pendingTerminalDelta = payload
+                      pendingTerminalDeltaEvent = event
                     } else {
                       if (!safeEnqueue(payload, `stream_event:${eventType}`)) {
                         break
@@ -7305,10 +7340,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 pendingTerminalDelta = encoder.encode(
                   `event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
-                    delta: { stop_reason: "end_turn", stop_sequence: null },
+                    delta: { stop_reason: "end_turn", stop_sequence: null, ...safeguardResultsDelta() },
                     usage: { output_tokens: lastUsage?.output_tokens ?? 0 },
                   })}\n\n`,
                 )
+                pendingTerminalDeltaEvent = null
                 pendingStructuredTextLength = text.length
               }
 
@@ -7654,6 +7690,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       recoveryEvent.type === "message_delta"
                       || recoveryEvent.type === "message_stop"
                     ) releaseHeldDenies(`silent_recovery_${recoveryEvent.type}`)
+                    // A recovered tool call is reviewed on this turn, not the silent one.
+                    safeguardResults = mergeSafeguardResults(safeguardResults, safeguardResultsOf(recoveryEvent))
                     if (recoveryEvent.type === "message_start") turnGenerating = true
                     if (
                       recoveryEvent.type === "content_block_start"
@@ -8529,7 +8567,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 const terminalDeltaEnqueued = enqueueTerminalDelta(encoder.encode(
                   `event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
-                    delta: { stop_reason: "tool_use", stop_sequence: null },
+                    delta: { stop_reason: "tool_use", stop_sequence: null, ...safeguardResultsDelta() },
                     usage: { output_tokens: lastUsage?.output_tokens ?? 0 }
                   })}\n\n`
                 ), "recover_message_delta")
@@ -8708,7 +8746,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 enqueueTerminalDelta(encoder.encode(
                   `event: message_delta\ndata: ${JSON.stringify({
                     type: "message_delta",
-                    delta: { stop_reason: "max_tokens", stop_sequence: null },
+                    delta: { stop_reason: "max_tokens", stop_sequence: null, ...safeguardResultsDelta() },
                     usage: { output_tokens: lastUsage?.output_tokens ?? 0 }
                   })}\n\n`
                 ), "capped_turn_message_delta")
@@ -8875,6 +8913,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       stop_reason: errorStopReason,
                       stop_sequence: null,
                       ...(assistantRefusal ? { stop_details: assistantRefusal.stopDetails } : {}),
+                      ...safeguardResultsDelta(),
                     },
                     usage: { output_tokens: 0 }
                   })}\n\n`

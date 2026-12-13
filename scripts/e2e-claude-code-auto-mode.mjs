@@ -19,7 +19,7 @@
 // model or prompt that never triggers the classifier FAILS instead of passing
 // vacuously.
 //
-//   bun scripts/e2e-claude-code-auto-mode.mjs
+//   [PROBE_PROFILE=<profile id>] bun scripts/e2e-claude-code-auto-mode.mjs
 import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -65,9 +65,13 @@ const relay = Bun.serve({
       requestClasses.push(req.headers.get('x-claude-code-request-class') ?? 'none')
     }
     url.port = String(PROXY_PORT)
+    // PROBE_PROFILE pins the Meridian profile this live run bills, as
+    // meridian-gate does; without it the instance's active profile answers.
+    const headers = new Headers(req.headers)
+    if (process.env.PROBE_PROFILE) headers.set('x-meridian-profile', process.env.PROBE_PROFILE)
     return fetch(url, {
       method: req.method,
-      headers: req.headers,
+      headers,
       body: req.body,
       duplex: 'half',
       timeout: false,
@@ -99,6 +103,10 @@ function childEnv(configDir, extra = {}) {
     CLAUDE_CONFIG_DIR: configDir,
     ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`,
     ANTHROPIC_AUTH_TOKEN: 'meridian-e2e-dummy',
+    // This gate is about the client's OWN classifier requests. With the
+    // server-side review forwarded (e2e-claude-code-server-classifier.mjs)
+    // the client never makes them, so pin it to local classification.
+    CLAUDE_CODE_AUTO_MODE_SERVER: '0',
     ...extra,
   }
 }

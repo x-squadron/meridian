@@ -188,6 +188,46 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     hour. Absent keeps today's behavior exactly.
   - *Keepalive needs nothing.* A turn that writes the five-minute tier already
     stops keepalive tracking for its session.
+- **Auto mode's server-side classifier review** (`safeguards.ts`, x-squadron
+  fork, 2026-12-13). In auto mode Claude Code sends `anthropic-beta:
+  dangerous-tool-use-*` with a `safeguards` body field, its classifier context
+  (working directory, rules, git state, refused calls), and expects per-call
+  verdicts in `delta.safeguard_results` of the final `message_delta`. One
+  response without them makes the client classify locally for the rest of the
+  session, through billed classifier requests that its notice says end by
+  2027-02-16.
+  - *Through the CLI's env.* The CLI builds the upstream request, and its
+    `--betas` flag drops custom betas on subscription logins. Per request, the
+    beta goes in `ANTHROPIC_BETAS` and the context in `CLAUDE_CODE_EXTRA_BODY`,
+    merged with the operator's own values. Each half is mirrored as the client
+    sent it. An operator extra body that is not a JSON object, or a value over
+    120 KB (Linux refuses one env string over 128 KiB), drops the review for
+    that request rather than failing it; the client then classifies locally.
+  - *Verdicts are carried, never made.* Verdicts from every upstream
+    `message_delta` of a response, main and silent-recovery turns, are pooled
+    and set on the delta the client gets, including the ones the stream handler
+    writes itself: `sendTerminalDelta`'s `tool_use` override would otherwise
+    drop them on every passthrough tool turn. The withheld upstream delta is
+    re-encoded when sent, so verdicts pooled after it arrived (a recovered tool
+    call) still ride on it. Verdicts are keyed by tool-use ID,
+    which resolving `mcp__oc__` names already leaves unchanged.
+  - *Streaming only.* Where the field sits in a non-streaming response has not
+    been observed, so non-streaming responses carry none.
+  - *Keepalive keeps them.* A beat copies the request's env so its request has
+    the same shape as the turn it keeps warm. Whether the beta changes the cache
+    key, and what a review of a beat costs, were not measured; keeping the
+    shape is the safer default.
+  - *Evidence* (owner's subscription, 2026-12-13). Through the CLI's env, the
+    review returns `evaluated` verdicts for `mcp__oc__Bash` as for `Bash`, and a
+    `hard_deny` rule came back `flagged` 2 of 2 for each name.
+    `scripts/e2e-claude-code-server-classifier.mjs` drives a real Claude Code
+    client through Meridian (see E2E.md): before, every turn logged
+    `server_no_result` and fell back; after, every main request carried the
+    context, every tool call came back with a verdict, a call that only the
+    review could block came back `flagged` and the client refused it, and no
+    local classifier request reached Meridian.
+    `scripts/e2e-claude-code-auto-mode.mjs` pins `CLAUDE_CODE_AUTO_MODE_SERVER=0`
+    because it tests the client's local classifier requests.
 - **Prompt-cache keepalive** (#1193, contributed by @XInTheDark, redesigned
   with the owner 2026-10-26; `cacheKeepalive.ts` schedules, pure;
   `cacheKeepaliveRunner.ts` sends one beat).
