@@ -7137,6 +7137,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             // The upstream event behind pendingTerminalDelta, re-encoded when it
             // is sent so verdicts pooled after it arrived still ride on it.
             let pendingTerminalDeltaEvent: unknown = null
+            // Upstream message_delta events seen, so a reply that lost its
+            // verdicts can say whether upstream sent the event at all.
+            let upstreamDeltasSeen = 0
+            const noteUpstreamDelta = (event: unknown): void => {
+              upstreamDeltasSeen += 1
+              safeguardResults = mergeSafeguardResults(safeguardResults, safeguardResultsOf(event))
+            }
             // The turn budget the LAST SDK attempt asked for. attemptMaxTurns
             // is attempt-local; the outer catch (recovery predicates) needs
             // the final value.
@@ -7153,7 +7160,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const enqueueTerminalDelta = (payload: Uint8Array, source: string): boolean => {
               if (terminalDeltaSent) return false
               const enqueued = safeEnqueue(payload, source)
-              if (enqueued) terminalDeltaSent = true
+              if (enqueued) {
+                terminalDeltaSent = true
+                // One such reply makes Claude Code classify locally for the
+                // rest of the session, and it leaves no other trace.
+                if (safeguardOverrides?.CLAUDE_CODE_EXTRA_BODY !== undefined && safeguardResults === undefined) {
+                  diagnosticLog.log({
+                    level: "warn",
+                    category: "session",
+                    requestId: requestMeta.requestId,
+                    message: `${requestMeta.requestId} auto-mode review missing from the reply: upstreamDeltas=${upstreamDeltasSeen} source=${source} toolUses=${streamedToolUseIds.size} earlyStop=${earlyStopFired}`,
+                  })
+                }
+              }
               return enqueued
             }
             const sendTerminalStop = (source: string): boolean => {
@@ -8066,6 +8085,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Skip intermediate message_delta with stop_reason: tool_use
                     // (SDK is about to execute MCP tools and continue)
                     if (eventType === "message_delta") {
+                      // Before the skip: a turn can mix a hidden tool with a
+                      // client one, whose verdict is on this event.
+                      noteUpstreamDelta(event)
                       const deltaUsage = (event as unknown as { usage?: TokenUsage }).usage
                       if (deltaUsage) lastUsage = { ...lastUsage, ...deltaUsage }
                       const stopReason = (event as any).delta?.stop_reason
@@ -8123,10 +8145,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                     // Strip SDK-only fields (context_management on message_delta) that stock
                     // Anthropic clients crash on — the real API never returns them (#525).
                     stripNonStandardStreamFields(event)
-                    if (eventType === "message_delta") {
-                      safeguardResults = mergeSafeguardResults(safeguardResults, safeguardResultsOf(event))
-                      attachSafeguardResults(event, safeguardResults)
-                    }
+                    if (eventType === "message_delta") attachSafeguardResults(event, safeguardResults)
                     const payload = encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify(event)}\n\n`)
                     if (eventType === "message_delta") {
                       // Withheld, not dropped — see sendTerminalDelta. Every
@@ -8687,7 +8706,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                       || recoveryEvent.type === "message_stop"
                     ) releaseHeldDenies(`silent_recovery_${recoveryEvent.type}`)
                     // A recovered tool call is reviewed on this turn, not the silent one.
-                    safeguardResults = mergeSafeguardResults(safeguardResults, safeguardResultsOf(recoveryEvent))
+                    if (recoveryEvent.type === "message_delta") noteUpstreamDelta(recoveryEvent)
                     if (recoveryEvent.type === "message_start") turnGenerating = true
                     if (
                       recoveryEvent.type === "content_block_start"

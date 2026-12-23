@@ -344,7 +344,13 @@ Contract*, *Cancellation Contract*; public routes and headers are in
     drop them on every passthrough tool turn. The withheld upstream delta is
     re-encoded when sent, so verdicts pooled after it arrived (a recovered tool
     call) still ride on it. Verdicts are keyed by tool-use ID,
-    which resolving `mcp__oc__` names already leaves unchanged.
+    which resolving `mcp__oc__` names already leaves unchanged. They are read
+    before a delta is skipped for a hidden tool block, since that turn may also
+    hold a client call.
+  - *A lost review is logged.* A streamed reply to a request that carried the
+    context, but sent without verdicts, writes a `session` warning. Its
+    `upstreamDeltas` count tells an upstream that sent the event without
+    verdicts from a stream that ended before the event.
   - *Streaming only.* Where the field sits in a non-streaming response has not
     been observed, so non-streaming responses carry none.
   - *Keepalive keeps them.* A beat copies the request's env so its request has
