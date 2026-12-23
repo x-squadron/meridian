@@ -11,6 +11,7 @@ import { isCredentialsReadOnly } from "./credentialsMode"
 import { credentialsFilePathForProfile } from "./tokenRefresh"
 import { claudeLog } from "../logger"
 import { authFieldPaths, describeAuthFields } from "./authDiscovery"
+import { readClaudeAuthStatus } from "./claudeAuthProbe"
 import { startAuthStatusProcess, startOwnedClaudeProcess, AuthStatusProcessFailure, type AuthStatusProcess } from "./authStatusProcess"
 import { authStatusOwnerContext, type AuthStatusOwnerState, type AuthRefresh } from "./authStatusOwnership"
 import { DEFAULT_CLAUDE_EXECUTABLE_PREFERENCE, savedClaudeExecutablePreference, type ClaudeExecutablePreference } from "./claudeExecutablePreference"
@@ -266,8 +267,13 @@ export function claudeModelFamily(model: string): ClaudeModelFamily {
  * downgrade its concurrent siblings, while an Extra Usage refusal still does
  * (#901). Optional: clients without a session identity fall back to the
  * profile-wide bench.
+ *
+ * `parentSessionKey` is read-only: when supplied (e.g. a Pi `fork-side-call`
+ * carrying its conversation's ID, #1450), an active bench on that parent
+ * session on the same profile also applies here without widening bench
+ * recording.
  */
-export function mapModelToClaudeModel(model: string, subscriptionType?: string | null, agentMode?: string | null, profileId?: string, sessionKey?: string): ClaudeModel {
+export function mapModelToClaudeModel(model: string, subscriptionType?: string | null, agentMode?: string | null, profileId?: string, sessionKey?: string, parentSessionKey?: string): ClaudeModel {
   const family = claudeModelFamily(model)
   if (family === "haiku") return "haiku"
 
@@ -307,7 +313,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
     if (fableOverrideRaw && fableOverride !== "fable[1m]") {
       warnUnrecognizedTierOverride("FABLE_MODEL", fableOverrideRaw, "fable")
     }
-    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey)) return "fable[1m]"
+    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "fable[1m]"
     return "fable"
   }
 
@@ -330,7 +336,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
     if (opusOverrideRaw && opusOverride !== "opus[1m]") {
       warnUnrecognizedTierOverride("OPUS_MODEL", opusOverrideRaw, "opus")
     }
-    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey)) return "opus[1m]"
+    if (use1m && !isSubagent && !isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "opus[1m]"
     return "opus"
   }
 
@@ -342,7 +348,7 @@ export function mapModelToClaudeModel(model: string, subscriptionType?: string |
   // tier is a no-op there; see sonnetHasNative1mContext (#1212).
   const sonnetOverride = process.env.MERIDIAN_SONNET_MODEL ?? process.env.CLAUDE_PROXY_SONNET_MODEL
   if (sonnetOverride === "sonnet[1m]") {
-    if (!use1m || isSubagent || isExtendedContextKnownUnavailable(profileId, sessionKey)) return "sonnet"
+    if (!use1m || isSubagent || isExtendedContextKnownUnavailable(profileId, sessionKey, parentSessionKey)) return "sonnet"
     return "sonnet[1m]"
   }
 
@@ -489,14 +495,17 @@ export function recordExtendedContextRateLimited(
 }
 
 /**
- * Returns true while [1m] is benched for this profile, or for this session on
- * it. Expired marks are dropped on read, so the next request probes [1m] once —
- * and if the window has genuinely reset, it simply succeeds.
+ * Returns true while [1m] is benched for this profile, for this session on it,
+ * or (when supplied) for `parentSessionKey` on the same profile. Expired marks
+ * are dropped on read, so the next request probes [1m] once — and if the
+ * window has genuinely reset, it simply succeeds.
  */
-export function isExtendedContextKnownUnavailable(profileId?: string, sessionKey?: string): boolean {
+export function isExtendedContextKnownUnavailable(profileId?: string, sessionKey?: string, parentSessionKey?: string): boolean {
   const now = Date.now()
   if (benchActive(profileBenchKey(profileId), now)) return true
-  return sessionKey ? benchActive(sessionBenchKey(profileId, sessionKey), now) : false
+  if (sessionKey && benchActive(sessionBenchKey(profileId, sessionKey), now)) return true
+  if (parentSessionKey && parentSessionKey !== sessionKey && benchActive(sessionBenchKey(profileId, parentSessionKey), now)) return true
+  return false
 }
 
 /** Clear extended-context benches — for testing only. Clearing a profile also
@@ -544,6 +553,16 @@ export function hasExtendedContext(model: ClaudeModel): boolean {
 export function sonnetHasNative1mContext(sonnetModel?: string): boolean {
   const match = /^claude-sonnet-(\d+)(?:[-.[]|$)/.exec(sonnetModel?.trim().toLowerCase() ?? "")
   return match !== null && Number(match[1]) >= 5
+}
+
+/**
+ * Whether the concrete Opus id behind the `opus` alias runs with a native 1M
+ * window without requiring the `[1m]` suffix. Scoped to Opus 5.6 so legacy
+ * Opus 5.5 and earlier pins keep existing 200K downgrade behavior.
+ */
+export function opusHasNative1mContext(opusModel?: string): boolean {
+  const normalized = opusModel?.trim().toLowerCase().replace(/\[1m\]$/, "") ?? ""
+  return /^claude-opus-5-6(?:-|$)/.test(normalized)
 }
 
 /**
@@ -691,15 +710,6 @@ const warnedAuthStatusFailures = new Map<string, string>()
 const authContextLabel = (profileId: string | undefined) => profileId ? `profile "${profileId}"` : "the default account"
 const formatSeconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`
 
-function reportedLoggedIn(stdout: unknown): boolean | undefined {
-  try {
-    const loggedIn: unknown = JSON.parse(String(stdout))?.loggedIn
-    return typeof loggedIn === "boolean" ? loggedIn : undefined
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * Why a `claude auth status` run gave no answer, in terms an operator can act
  * on. Never quotes the CLI's output, which carries the account's email.
@@ -710,13 +720,10 @@ function describeAuthStatusFailure(err: unknown): string {
     if (err.reason === "cancelled") return "Claude auth-status check cancelled during instance shutdown"
     return `no answer within ${AUTH_STATUS_SPAWN_TIMEOUT_MS / 1000}s, so the check was killed`
   }
-  const e = err as { killed?: boolean; signal?: string | null; code?: unknown; stdout?: unknown } | null
+  const e = err as { killed?: boolean; signal?: string | null; code?: unknown } | null
   if (e?.killed) return `no answer within ${AUTH_STATUS_SPAWN_TIMEOUT_MS / 1000}s, so the check was killed`
-  if (typeof e?.code === "number") {
-    const loggedIn = reportedLoggedIn(e.stdout)
-    return `\`claude auth status\` exited with code ${e.code}${loggedIn === undefined ? "" : ` reporting loggedIn: ${loggedIn}`}`
-  }
   if (e?.signal) return `\`claude auth status\` was terminated by ${e.signal}`
+  if (typeof e?.code === "number") return `\`claude auth status\` exited with code ${e.code}`
   if (typeof e?.code === "string") return `could not run \`claude auth status\` (${e.code})`
   if (err instanceof SyntaxError) return "`claude auth status` answered with output that is not JSON"
   return (err instanceof Error ? err.message : String(err)).split("\n")[0]!.slice(0, 200)
@@ -816,10 +823,13 @@ function startAuthStatusRefresh(
       // Exit 1 with a complete negative answer is a logout, not an unavailable
       // probe. Keeping the last login here resurrects a credential the CLI has
       // explicitly rejected. A killed/failed process still keeps its fallback.
-      if (err instanceof Error && "code" in err && err.code === 1
+      const probe = err instanceof Error && "code" in err && typeof err.code === "number" && err.code !== 0
         && !("killed" in err && err.killed === true)
         && !("signal" in err && err.signal != null)
-        && "stdout" in err && reportedLoggedIn(err.stdout) === false) {
+        && "stdout" in err && typeof err.stdout === "string"
+        && "stderr" in err && typeof err.stderr === "string"
+        ? readClaudeAuthStatus(err.code, err.stdout, err.stderr) : null
+      if (probe?.kind === "verified") {
         const status: ClaudeAuthStatus = { ...(cache ? cache.lastKnownGood : lastKnownGoodAuthStatus), loggedIn: false }
         console.warn(`[PROXY] Claude auth status for ${authContextLabel(profileId)} exited with code 1 reporting loggedIn: false; login required`)
         if (cache) {
@@ -836,15 +846,16 @@ function startAuthStatusRefresh(
       const failures = (cache ? cache.failures : cachedAuthStatusFailures) + 1
       const everAnswered = Boolean(cache ? cache.lastKnownGood : lastKnownGoodAuthStatus)
       const retryInMs = authStatusFailureTtlMs(failures)
+      const reason = probe?.reason ?? describeAuthStatusFailure(err)
       claudeLog("auth.status_failed", {
         source: "cli_async",
         profile: profileId ?? "default",
-        error: String(err),
+        error: reason,
         servingLastKnownGood: everAnswered,
         consecutiveFailures: failures,
         retryInMs,
       })
-      warnAuthStatusFailure(profileId, describeAuthStatusFailure(err), failures, everAnswered, retryInMs)
+      warnAuthStatusFailure(profileId, reason, failures, everAnswered, retryInMs)
       if (cache) {
         cache.isFailure = true; cache.failures = failures; cache.at = Date.now(); cache.status = null
         cache.credMtimeMs = credMtime

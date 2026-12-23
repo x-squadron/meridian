@@ -211,7 +211,7 @@ const HIT_YOUR_SPEND_LIMIT = /^\s*(?:(?:error|api error|claude code returned an 
  * always, the harmless "custom betas" warning being emitted first. Both shapes
  * then fell through to the code-1 branch, which tells the operator to run
  * `claude login` for what is actually a quota refusal. */
-const REACHED_YOUR_TIER_LIMIT = /^[ \t]*(?:(?:error|api error|claude code returned an error result|subprocess stderr):[ \t]*)*(?:\d{3}[ \t]+)?you(?:'|’)ve reached your (?:claude )?(?:fable|mythos|opus|sonnet|haiku)(?: \d+(?:\.\d+)*)? limit(?:(?:[.!][ \t]+|[ \t]+)(?:(?:run[ \t]+)?\/usage-credits(?:[ \t]+to[ \t]+continue)?(?:[ \t]+or[ \t]+switch[ \t]+models[ \t]+with[ \t]+\/model)?|\/model[ \t]+to[ \t]+switch[ \t]+models|switch[ \t]+to[ \t]+another[ \t]+model(?:,[ \t]+or[ \t]+manage[ \t]+usage[ \t]+credits[ \t]+at[ \t]+https:\/\/claude\.ai\/[^\s,]+,)?(?:[ \t]+to[ \t]+continue)?)\.?|[.!]?)[ \t\r]*$/m
+const REACHED_YOUR_TIER_LIMIT = /^[ \t]*(?:(?:error|api[ _]error|claude code returned an error result|subprocess stderr):[ \t]*)*(?:\d{3}[ \t]+)?you(?:'|’)ve reached your (?:claude )?(?:fable|mythos|opus|sonnet|haiku)(?: \d+(?:\.\d+)*)? limit(?:(?:[.!][ \t]+|[ \t]+)(?:(?:run[ \t]+)?\/usage-credits(?:[ \t]+to[ \t]+continue)?(?:[ \t]+or[ \t]+switch[ \t]+models[ \t]+with[ \t]+\/model)?|\/model[ \t]+to[ \t]+switch[ \t]+models|switch[ \t]+to[ \t]+another[ \t]+model(?:,[ \t]+or[ \t]+manage[ \t]+usage[ \t]+credits[ \t]+at[ \t]+https:\/\/claude\.ai\/[^\s,]+,)?(?:[ \t]+to[ \t]+continue)?)\.?|[.!]?)[ \t\r]*$/m
 
 /**
  * The CLI's refusal when a turn hit the output-token maximum.
@@ -240,8 +240,11 @@ export function isOutputTokenCapExceeded(message: string | undefined | null): bo
 
 /** Canonical Claude Code usage-credit banner. Anchor on the raw message or the
  * known SDK wrappers so quoted docs, MCP stderr, and negated/incidental prose
- * cannot exhaust every profile in a priority pool. */
-const OUT_OF_USAGE_CREDITS = /^\s*(?:(?:error|api error|claude code returned an error result):\s*)*you(?:'|’)re out of usage credits(?:[.!]\s*)?(?:\/model to switch models\.?)?\s*$/
+ * cannot exhaust every profile in a priority pool. The CLI ends it either with
+ * "/model to switch models." or, like REACHED_YOUR_TIER_LIMIT, with "Switch to
+ * another model[, or manage usage credits at <claude.ai url>,] to continue."
+ * Only those enumerated tails and a claude.ai URL are accepted. */
+const OUT_OF_USAGE_CREDITS = /^\s*(?:(?:error|api error|claude code returned an error result):\s*)*you(?:'|’)re out of usage credits(?:[.!]\s*)?(?:\/model to switch models\.?|switch to another model(?:, or manage usage credits at https:\/\/claude\.ai\/[^\s,]+,)? to continue\.?)?\s*$/
 
 /** Bare HTTP codes are useful SDK signals only when they are not embedded in
  * an opaque hexadecimal identity. Managed transcript errors include random
@@ -368,6 +371,14 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
     }
   }
 
+  if (REACHED_YOUR_TIER_LIMIT.test(lower)) {
+    return {
+      status: 429,
+      type: "rate_limit_error",
+      message: "Claude reported a model usage limit. Switch to another model or manage usage credits."
+    }
+  }
+
   // Rate limiting. All quota exhaustion must classify as rate_limit_error
   // (429), not generic api_error: clients back off correctly and priority
   // routing's failover keys off this class. Misclassifying costs a 500 and a
@@ -381,7 +392,7 @@ export function classifyError(errMsg: string, model?: string): ClassifiedError {
   // variants seen so far and the daily/monthly/5-hour ones that would
   // otherwise be the next report.
   if (HTTP_429.test(lower) || lower.includes("rate limit") || lower.includes("too many requests")
-    || HIT_YOUR_LIMIT.test(lower) || HIT_YOUR_SPEND_LIMIT.test(lower) || REACHED_YOUR_TIER_LIMIT.test(lower)
+    || HIT_YOUR_LIMIT.test(lower) || HIT_YOUR_SPEND_LIMIT.test(lower)
     || lower.includes("usage limit reached")
     || OUT_OF_USAGE_CREDITS.test(lower)) {
     const hint = lower.includes("1m") || lower.includes("context")
@@ -867,35 +878,135 @@ export function isStreamedToolBlockComplete(
   return streamedToolBlockVeto(record) === undefined
 }
 
+export type CliToolRejectionReason = "unavailable" | "unparseable_json"
+
+export interface CliRejectedToolResult {
+  id: string
+  name: string
+  reason: CliToolRejectionReason
+}
+
 // Claude Code refuses these calls before PreToolUse and before execution, so
 // each proves the call never ran. Name dispatch: the model used a bare client
 // name. Unparseable input: fine-grained streaming delivered arguments that the
 // CLI could not parse (for example a raw tab inside a string). Schema
 // validation failures are deliberately absent: their input parsed, so the
 // call is not merely undelivered but wrong, and the model must correct it.
-const CLI_REJECTION_PATTERNS: readonly RegExp[] = [
-  /^<tool_use_error>Error: No such tool available: ([^<>]+)<\/tool_use_error>$/,
-  /^<tool_use_error>InputValidationError: ([^\s<>]+) was called with input that could not be parsed as JSON\.\n[\s\S]*<\/tool_use_error>$/,
+const CLI_REJECTION_RULES: ReadonlyArray<{ reason: CliToolRejectionReason; pattern: RegExp }> = [
+  {
+    reason: "unavailable",
+    pattern: /^<tool_use_error>Error: No such tool available: ([^<>]+)<\/tool_use_error>$/,
+  },
+  {
+    reason: "unparseable_json",
+    pattern: /^<tool_use_error>InputValidationError: ([^\s<>]+) was called with input that could not be parsed as JSON\.\n[\s\S]*<\/tool_use_error>$/,
+  },
 ]
 
-/** CLI dispatch rejection, keyed by the exact tool-use id and name. A generic
- * failed tool_result is not evidence that a call was never executed. */
-export function cliRejectedToolResults(content: unknown): Array<{ id: string; name: string }> {
+/** CLI dispatch rejection with its parsed reason, keyed by the exact tool-use
+ * id and name. A generic failed tool_result is not evidence that a call was
+ * never executed. */
+export function cliRejectedToolResultDetails(content: unknown): CliRejectedToolResult[] {
   if (!Array.isArray(content)) return []
-  const rejected: Array<{ id: string; name: string }> = []
+  const rejected: CliRejectedToolResult[] = []
   for (const block of content) {
     if (!block || typeof block !== "object" || block.type !== "tool_result" ||
       block.is_error !== true || typeof block.tool_use_id !== "string" ||
       typeof block.content !== "string") continue
-    for (const pattern of CLI_REJECTION_PATTERNS) {
-      const name = pattern.exec(block.content)?.[1]
+    for (const rule of CLI_REJECTION_RULES) {
+      const name = rule.pattern.exec(block.content)?.[1]
       if (name) {
-        rejected.push({ id: block.tool_use_id, name })
+        rejected.push({ id: block.tool_use_id, name, reason: rule.reason })
         break
       }
     }
   }
   return rejected
+}
+
+/** CLI dispatch rejection, keyed by the exact tool-use id and name. A generic
+ * failed tool_result is not evidence that a call was never executed. */
+export function cliRejectedToolResults(content: unknown): Array<{ id: string; name: string }> {
+  return cliRejectedToolResultDetails(content).map(({ id, name }) => ({ id, name }))
+}
+
+/** Carries a retryable 502 classification for a CLI-rejected unparseable tool
+ * call while keeping the raw SDK termination string on `message` for logs. */
+export class UnparseableToolJsonError extends Error {
+  readonly classified: { status: 502; type: "api_error"; message: string }
+  readonly diagnosticSuffix: string
+
+  constructor(
+    classified: { status: 502; type: "api_error"; message: string },
+    upstreamMessage: string,
+    diagnosticSuffix: string,
+  ) {
+    super(upstreamMessage)
+    this.name = "UnparseableToolJsonError"
+    this.classified = classified
+    this.diagnosticSuffix = diagnosticSuffix
+  }
+}
+
+export interface UnparseableToolJsonRejectionInput {
+  reason: SdkTermination["reason"]
+  passthrough: boolean
+  attemptedMaxTurns: number | undefined
+  capturedToolUses: number
+  toolCalls: readonly { id: string; name: string }[]
+  streamedBlocks?: readonly StreamedToolBlockRecord[]
+  cliRejections: ReadonlyMap<string, { name: string; reason: CliToolRejectionReason }>
+  uncapturedVeto?: UncapturedDeliveryVeto
+  requireIncompleteJsonVeto: boolean
+  classifiedError: { status: number; type: string; message: string }
+}
+
+/**
+ * Replaces the generic 500 `Reached maximum number of turns (1)` fallback when
+ * a single-turn passthrough query captured nothing and every tool call was
+ * explicitly rejected by CLI dispatch with at least one unparseable-JSON
+ * rejection. Leaves auth, billing, rate-limit, overflow, and other classified
+ * errors untouched, and refuses unclosed or unforwarded streamed blocks.
+ */
+export function unparseableToolJsonRejectionError(
+  input: UnparseableToolJsonRejectionInput,
+): { status: 502; type: "api_error"; message: string } | undefined {
+  if (!input.passthrough || input.reason !== "max_turns" || input.attemptedMaxTurns !== 1) return undefined
+  if (input.capturedToolUses > 0 || input.toolCalls.length === 0) return undefined
+  if (input.classifiedError.status !== 500 || input.classifiedError.type !== "api_error") return undefined
+
+  if (input.requireIncompleteJsonVeto) {
+    if (input.uncapturedVeto !== "incomplete_json") return undefined
+    if (!input.streamedBlocks || input.streamedBlocks.length === 0) return undefined
+  }
+
+  if (input.streamedBlocks && input.streamedBlocks.length > 0) {
+    let sawIncompleteJson = false
+    for (const block of input.streamedBlocks) {
+      const veto = streamedToolBlockVeto(block)
+      if (veto === "unforwarded" || veto === "unclosed") return undefined
+      if (veto === "incomplete_json") sawIncompleteJson = true
+    }
+    if (input.requireIncompleteJsonVeto && !sawIncompleteJson) return undefined
+  }
+
+  const unparseableNames: string[] = []
+  const seenNames = new Set<string>()
+  for (const call of input.toolCalls) {
+    const rejection = input.cliRejections.get(call.id)
+    if (!rejection || rejection.name !== call.name) return undefined
+    if (rejection.reason === "unparseable_json" && !seenNames.has(call.name)) {
+      seenNames.add(call.name)
+      unparseableNames.push(call.name)
+    }
+  }
+  if (unparseableNames.length === 0) return undefined
+
+  const quoted = unparseableNames.map(name => JSON.stringify(name))
+  const message = quoted.length === 1
+    ? `The model called tool ${quoted[0]} with arguments that could not be parsed as JSON, so the call was rejected before execution. Retry the request.`
+    : `The model called tools ${quoted.join(", ")} with arguments that could not be parsed as JSON, so the calls were rejected before execution. Retry the request.`
+  return { status: 502, type: "api_error", message }
 }
 
 /**

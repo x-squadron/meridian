@@ -3,7 +3,7 @@
  * `safeguards` context reach the CLI subprocess through its env.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "bun:test"
+import { describe, it, expect, beforeEach, afterEach, setSystemTime } from "bun:test"
 
 import { installSdkMock } from "./sdkMock"
 import { installLoggerMock } from "./loggerMock"
@@ -131,12 +131,17 @@ describe("verdicts on message_delta", () => {
 })
 
 let queryEnvs: Array<Record<string, string | undefined>> = []
+let queryResumes: Array<string | undefined> = []
+/** When set, every resumed query is refused with this error. */
+let refuseResume: string | undefined
 
 installSdkMock(() => ({
   query: (opts: any) => {
     queryEnvs.push(opts.options?.env || {})
+    queryResumes.push(opts.options?.resume)
     const sessionId = resolveMockSdkSessionId(opts.options, "sdk-1")
     return (async function* () {
+      if (refuseResume && opts.options?.resume) throw new Error(refuseResume)
       yield { ...assistantMessage([{ type: "text", text: "ok" }]), session_id: sessionId }
     })()
   },
@@ -177,6 +182,8 @@ describe("the auto-mode review reaches the subprocess env", () => {
   beforeEach(async () => {
     await clearSessionCache()
     queryEnvs = []
+    queryResumes = []
+    refuseResume = undefined
     savedBetas = process.env.ANTHROPIC_BETAS
     savedExtraBody = process.env.CLAUDE_CODE_EXTRA_BODY
     delete process.env.ANTHROPIC_BETAS
@@ -220,5 +227,48 @@ describe("the auto-mode review reaches the subprocess env", () => {
     expect(res.status).toBe(200)
     expect(queryEnvs[0]!.CLAUDE_CODE_EXTRA_BODY).toBe("not json")
     expect(queryEnvs[0]!.ANTHROPIC_BETAS).toBeUndefined()
+  })
+
+  it.each([
+    ["Extra Usage", "JSON", "Out of extra usage", false],
+    ["Extra Usage", "SSE", "Out of extra usage", true],
+    ["lost session", "JSON", "No conversation found with session ID: gone", false],
+    ["lost session", "SSE", "No conversation found with session ID: gone", true],
+  ] as const)("keeps the review on a cold side-call fork and its fresh replay (%s, %s)", async (_refusal, _transport, error, stream) => {
+    const savedDelay = process.env.MERIDIAN_BUSY_RETRY_DELAY_MS
+    process.env.MERIDIAN_BUSY_RETRY_DELAY_MS = "0"
+    const session = "safeguards-session"
+    const headers = { "x-meridian-agent": "pi", "anthropic-beta": BETA }
+    const metadata = { user_id: JSON.stringify({ session_id: session }) }
+    const first = { role: "user", content: "read the config" }
+    try {
+      const turn = await post(message({ metadata, messages: [first] }), { ...headers, "x-claude-code-session-id": session })
+      expect(turn.status).toBe(200)
+      await turn.text()
+      queryEnvs = []
+      queryResumes = []
+      // Past the one-hour cache, so the side call's fork is a cold one.
+      setSystemTime(new Date(Date.now() + 61 * 60_000))
+      refuseResume = error
+      const side = await post(message({
+        metadata, stream, safeguards: CONTEXT,
+        messages: [first, { role: "assistant", content: "ok" }, { role: "user", content: "recap" }],
+      }), { ...headers, "x-claude-code-session-id": `${session}:side:1` })
+      expect(side.status).toBe(200)
+      await side.text()
+    } finally {
+      setSystemTime()
+      if (savedDelay === undefined) delete process.env.MERIDIAN_BUSY_RETRY_DELAY_MS
+      else process.env.MERIDIAN_BUSY_RETRY_DELAY_MS = savedDelay
+    }
+
+    expect(queryResumes[0]).toBeDefined()
+    expect(queryEnvs[0]!.FORCE_PROMPT_CACHING_5M).toBeUndefined()
+    expect(queryResumes.at(-1)).toBeUndefined()
+    expect(queryEnvs.at(-1)!.FORCE_PROMPT_CACHING_5M).toBe("1")
+    for (const env of queryEnvs) {
+      expect(env.ANTHROPIC_BETAS).toBe(BETA)
+      expect(JSON.parse(env.CLAUDE_CODE_EXTRA_BODY!)).toEqual({ safeguards: CONTEXT })
+    }
   })
 })

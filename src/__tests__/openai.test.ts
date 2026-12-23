@@ -965,6 +965,95 @@ describe("translateOpenAiToAnthropic", () => {
     } as unknown as Parameters<typeof translateOpenAiToAnthropic>[0])
     expect(result!.output_config?.format).toBe("json_schema")
   })
+
+  describe("tool_choice translation (#1666)", () => {
+    const sampleTools = [
+      {
+        type: "function" as const,
+        function: {
+          name: "get_weather",
+          description: "Get weather",
+          parameters: { type: "object", properties: { city: { type: "string" } } },
+        },
+      },
+    ]
+
+    it("translates a forced function object to Anthropic tool choice", () => {
+      const result = translateOpenAiToAnthropic({
+        messages: [{ role: "user", content: "hi" }],
+        tools: sampleTools,
+        tool_choice: { type: "function", function: { name: "get_weather" } },
+      })
+      expect(result!.tool_choice).toEqual({ type: "tool", name: "get_weather" })
+    })
+
+    it("translates required to any", () => {
+      const result = translateOpenAiToAnthropic({
+        messages: [{ role: "user", content: "hi" }],
+        tools: sampleTools,
+        tool_choice: "required",
+      })
+      expect(result!.tool_choice).toEqual({ type: "any" })
+    })
+
+    it("translates auto to auto", () => {
+      const result = translateOpenAiToAnthropic({
+        messages: [{ role: "user", content: "hi" }],
+        tools: sampleTools,
+        tool_choice: "auto",
+      })
+      expect(result!.tool_choice).toEqual({ type: "auto" })
+    })
+
+    it.each([
+      { label: "none", tool_choice: "none" },
+      { label: "unknown string", tool_choice: "any" },
+      { label: "empty string", tool_choice: "" },
+      { label: "null", tool_choice: null },
+      { label: "number", tool_choice: 42 },
+      { label: "boolean", tool_choice: true },
+      { label: "array", tool_choice: [] },
+      { label: "empty object", tool_choice: {} },
+      { label: "object auto", tool_choice: { type: "auto" } },
+      { label: "object required", tool_choice: { type: "required" } },
+      { label: "object any", tool_choice: { type: "any" } },
+      { label: "Responses flat function shape", tool_choice: { type: "function", name: "get_weather" } },
+      { label: "function missing body", tool_choice: { type: "function" } },
+      { label: "function null body", tool_choice: { type: "function", function: null } },
+      { label: "function string body", tool_choice: { type: "function", function: "get_weather" } },
+      { label: "function array body", tool_choice: { type: "function", function: [] } },
+      { label: "function missing name", tool_choice: { type: "function", function: {} } },
+      { label: "function empty name", tool_choice: { type: "function", function: { name: "" } } },
+      { label: "function whitespace name", tool_choice: { type: "function", function: { name: "   " } } },
+      { label: "function non-string name", tool_choice: { type: "function", function: { name: 123 } } },
+      { label: "custom tool choice", tool_choice: { type: "custom", custom: { name: "apply_patch" } } },
+    ])("leaves tool_choice unset for $label", ({ tool_choice }) => {
+      const result = translateOpenAiToAnthropic({
+        messages: [{ role: "user", content: "hi" }],
+        tools: sampleTools,
+        tool_choice,
+      })
+      expect(result!.tool_choice).toBeUndefined()
+    })
+
+    it.each([
+      { label: "omitted tools", tools: undefined },
+      { label: "empty tools array", tools: [] },
+    ])("omits tool_choice when $label", ({ tools }) => {
+      for (const tool_choice of [
+        "auto",
+        "required",
+        { type: "function", function: { name: "get_weather" } },
+      ]) {
+        const result = translateOpenAiToAnthropic({
+          messages: [{ role: "user", content: "hi" }],
+          tools: tools ? [...tools] : undefined,
+          tool_choice,
+        })
+        expect(result!.tool_choice).toBeUndefined()
+      }
+    })
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1689,9 +1778,18 @@ describe("buildModelList", () => {
     }
     expect(buildModelList(true, 0, true).find(m => m.id === "claude-fable-5-2")!.context_window).toBe(200_000)
   })
-  it("returns 13 models", () => {
-    expect(buildModelList(true).length).toBe(13)
-    expect(buildModelList(false).length).toBe(13)
+  it("lists the same unique model IDs regardless of extended context entitlement", () => {
+    const ids = buildModelList(true).map(model => model.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(buildModelList(false).map(model => model.id)).toEqual(ids)
+  })
+
+  it("advertises only adaptive thinking on Sonnet and Opus 5.6", () => {
+    for (const id of ["claude-sonnet-5-6", "claude-opus-5-6"]) {
+      const model = buildModelList(true).find(m => m.id === id)
+      expect(model?.capabilities?.thinking.types).toEqual({ adaptive: { supported: true }, enabled: { supported: false } })
+      expect(buildModelList(true, 0, true).find(m => m.id === id)?.context_window).toBe(200_000)
+    }
   })
 
   it("includes current and legacy Fable plus the supported Sonnet and Opus models for UI pickers", () => {
@@ -1757,7 +1855,7 @@ describe("buildModelList", () => {
   })
 
   it("matches the Anthropic Models API capabilities shape", () => {
-    const caps = buildModelList(true)[0]!.capabilities!
+    const caps = buildModelList(true).find(m => m.id === "claude-sonnet-5-5")!.capabilities!
     // Top-level capability groups present per the /v1/models schema.
     expect(caps.batch.supported).toBe(true)
     expect(caps.citations.supported).toBe(true)
