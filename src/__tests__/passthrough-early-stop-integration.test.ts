@@ -656,6 +656,34 @@ describe("Integration: passthrough early stop", () => {
       expect(deltas[0]!.data.delta).toEqual({ stop_reason: "end_turn", stop_sequence: null, safeguard_results: none })
     })
 
+    it("stream: a turn that mixes a hidden tool search with a client call keeps the call's verdict", async () => {
+      const [start, ...rest] = toolTurnMessages({ stop_reason: "tool_use", stop_sequence: null, safeguard_results: verdicts })
+      mockMessages = [start, toolUseBlockStart(1, "ToolSearch", "hidden-search"), inputJsonDelta(1, '{"query":"lint"}'), blockStop(1), ...rest]
+      const deferred = { ...READ_TOOL, name: "lint", defer_loading: true }
+      const response = await postClaudeCode(app, { ...request, tools: [READ_TOOL, deferred] }, `verdict-mixed-${TEST_RUN_ID}`)
+      expect(response.status).toBe(200)
+      const wire = await response.text()
+      expect(wire).not.toContain("hidden-search")
+      const deltas = parseSSE(wire).filter(e => e.event === "message_delta")
+      expect(deltas).toHaveLength(1)
+      expect(deltas[0]!.data.delta).toEqual({ stop_reason: "tool_use", stop_sequence: null, safeguard_results: verdicts })
+    })
+
+    it.each([
+      ["upstream sent none", true, {}, "upstreamDeltas=1"],
+      ["the verdict arrived", true, { safeguard_results: verdicts }, undefined],
+      ["no review was asked for", false, {}, undefined],
+    ] as const)("stream: logs a reply that lost its review only when it should (%s)", async (name, asks, extra, expected) => {
+      diagnosticLog.clear()
+      mockMessages = toolTurnMessages({ stop_reason: "tool_use", stop_sequence: null, ...extra })
+      const body = asks ? { ...request, safeguards: [{ type: "dangerous_tool_use", classifier_context: { v: 1 } }] } : request
+      const response = await postClaudeCode(app, body, `verdict-log-${name}-${TEST_RUN_ID}`, { "anthropic-beta": "dangerous-tool-use-2026-09-03" })
+      await response.text()
+      const lost = diagnosticLog.getRecent({ category: "session" }).map(entry => entry.message).filter(m => m.includes("auto-mode review missing"))
+      expect(lost).toHaveLength(expected ? 1 : 0)
+      if (expected) expect(lost[0]).toContain(expected)
+    })
+
     it("stream: no verdict is invented when upstream sent none", async () => {
       mockMessages = toolTurnMessages({ stop_reason: "tool_use", stop_sequence: null })
       const response = await postClaudeCode(app, request, `verdict-none-${TEST_RUN_ID}`)
