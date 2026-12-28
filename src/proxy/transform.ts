@@ -78,6 +78,8 @@ export interface RequestContext {
    * behaviour (their internal tools are mcp__-prefixed and already hidden).
    */
   hidesInternalTools?: boolean
+  /** The SDK runs the client's web search; its results are returned as native search blocks (webSearch.ts). */
+  runsClientWebSearch?: boolean
   prefersStreaming?: boolean
   extractFileChangesFromToolUse?: (toolName: string, toolInput: unknown) => FileChange[]
 

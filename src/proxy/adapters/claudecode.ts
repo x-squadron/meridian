@@ -18,6 +18,7 @@
  *     fingerprinting and a system-prompt hint (see server.ts + query.ts).
  */
 
+import { isWebSearchRequest } from "../webSearch"
 import type { Context } from "hono"
 import type { AgentAdapter } from "../adapter"
 import { type FileChange, extractFileChangesFromBash } from "../fileChanges"
@@ -333,6 +334,8 @@ export function isClaudeCodeAuxiliaryRequest(
   agentId?: string,
   fromCli = false,
 ): boolean {
+  // WebSearch's own request: answered beside the conversation, never a turn of it.
+  if (isWebSearchRequest(body)) return true
   if (requestClass !== undefined) return requestClass === "auxiliary"
   if (!body || typeof body !== "object") return false
   if (extractClaudeCodeSessionId(body) === undefined) return false
@@ -477,6 +480,8 @@ export const claudeCodeAdapter: AgentAdapter = {
   getRootSessionId(_c: Context, body?: unknown): string | undefined {
     return extractClaudeCodeSessionId(body)
   },
+
+  runsClientWebSearch: true,
 
   /** See `isClaudeCodeAuxiliaryRequest`. */
   isAuxiliaryRequest(c: Context, body?: unknown): boolean {
