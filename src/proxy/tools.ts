@@ -58,7 +58,8 @@ export const CLAUDE_CODE_ONLY_TOOLS = [
  * Agent SDK, which has no such server tools and cannot produce those blocks,
  * so a request carrying one can never succeed through the proxy. Match the
  * web_search/web_fetch families (any date suffix) so we catch future variants.
- * See #488 (opencode-websearch plugin) and #481 (Cherry Studio).
+ * See #488 (opencode-websearch plugin) and #481 (Cherry Studio). Claude Code's
+ * own WebSearch request is answered by the SDK's search instead: webSearch.ts.
  */
 const SERVER_TOOL_TYPE = /^web_(search|fetch)_\d+$/
 

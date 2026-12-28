@@ -540,6 +540,9 @@ response response.created → response.in_progress → output_item.added →
   client that leaves before the first byte (a startup warning says so).
 - **Anthropic server tools** (`web_search_*`, `web_fetch_*`) cannot be produced
   through the subscription path and are rejected with a 400.
+  Claude Code's own WebSearch request is the exception (`runsClientWebSearch`):
+  the SDK runs the search beside the conversation and `webSearch.ts` returns its
+  links in the native blocks.
 - **Implicit SDK attachments** in passthrough are suppressed by default
   (`CLAUDE_CODE_DISABLE_ATTACHMENTS=1`), which also bypasses the CLI's
   kept-deferred-tools optimization.
