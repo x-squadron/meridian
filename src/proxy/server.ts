@@ -134,6 +134,7 @@ import { describeLocalBootIdentity } from "./session/processIncarnation"
 import { openCodePrimaryAgentContextHash, requiresOpenCodeAgentReplay } from "./adapters/opencodeAgentContext"
 import { getOpenCodeSourceFeatureOverrides } from "./adapters/opencodeSourceFeatures"
 import { detectServerTools, serverToolErrorMessage } from "./tools"
+import { isWebSearchRequest, messageAsSse, webSearchBlocks } from "./webSearch"
 import { isSdkToolSearchCall, clientAbortDisposition, coalesceCompleteToolResultContinuation, createEarlyStopTracker, isClientForwardedToolUse, noteAssistantMessage, noteUserContent, settledToolCallAssistantUuid, settlesCheckpointThenContinues, shouldEarlyStop, toolResultUndoPlan, trackerCoversStreamedCalls } from "./passthroughEarlyStop"
 import { checkEmptyToolInputs, checkUndeliveredToolUses, type EnvelopeViolation } from "./envelopeIntegrity"
 import { classifyTurnOutcome, createRecoveryLifter, hasTruncatableText, shouldAttemptRecovery, shouldInjectSilentTurn, SILENT_TURN_NUDGE } from "./turnOutcome"
@@ -3089,8 +3090,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Native Anthropic server tools (web_search_*, web_fetch_*) can't run
         // through the Max/SDK path — fail fast with an actionable message
         // instead of silently bouncing an unrunnable tool back to the agent.
-        // See #488 (opencode-websearch) / #481 (Cherry Studio).
-        const serverTools = detectServerTools(body.tools)
+        // See #488 (opencode-websearch) / #481 (Cherry Studio). A client whose
+        // own search request the SDK can run instead is let through.
+        const serverTools = adapter.runsClientWebSearch && isWebSearchRequest(body)
+          ? []
+          : detectServerTools(body.tools)
         if (serverTools.length > 0) {
           return c.json(
             { type: "error", error: { type: "invalid_request_error", message: serverToolErrorMessage(serverTools) } },
@@ -4065,8 +4069,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // global MERIDIAN_PASSTHROUGH=0 would strand every tool call on the
         // proxy host. The setting is ineffective for polytoken (documented);
         // every other adapter's precedence is unchanged.
+        // A client web search is the reverse: only the SDK can run it.
         const passthrough = adapterBase === "polytoken"
           ? true
+          : pipelineCtx.runsClientWebSearch
+          ? false
           : adapter.instancePassthrough !== undefined
             ? adapter.instancePassthrough
             : pipelineCtx.passthrough !== undefined
@@ -6222,6 +6229,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   }
                 }
               }
+              if (pipelineCtx.runsClientWebSearch) {
+                for (const block of webSearchBlocks(message)) contentBlocks.push({ ...block })
+              }
               if (message.type === "assistant") {
                 assistantRefusal = assistantRefusalOf(message)
                 if (!sawTurnBoundarySignal) releaseHeldDenies("assistant_message")
@@ -6904,7 +6914,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               await finalizePriorityPublication()
               const responseSessionId = currentSessionId || resumeSessionId || `session_${Date.now()}`
 
-              return new Response(JSON.stringify({
+              const reply = {
             id: `msg_${Date.now()}`,
             type: "message",
             role: "assistant",
@@ -6919,9 +6929,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               cache_read_input_tokens: lastUsage?.cache_read_input_tokens,
               cache_creation_input_tokens: lastUsage?.cache_creation_input_tokens,
             },
-          }), {
+          }
+          const asSse = pipelineCtx.runsClientWebSearch === true && body.stream === true
+          return new Response(asSse ? messageAsSse(reply) : JSON.stringify(reply), {
             headers: {
-              "Content-Type": "application/json",
+              "Content-Type": asSse ? "text/event-stream" : "application/json",
               "X-Claude-Session-ID": responseSessionId,
               ...withheldHeaders,
               ...formatCompactionHeaders(compactions),

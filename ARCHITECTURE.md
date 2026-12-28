@@ -324,6 +324,7 @@ src/
 │   ├── updateCheck.ts         ← Opt-in cached npm registry lookup for the newest published version
 │   ├── pluginUpdateCheck.ts   ← Same check for each loaded plugin's npm package, run in updateCheck's pass
 │   ├── tools.ts               ← Tool blocking lists, MCP server name, allowed tools
+│   ├── webSearch.ts           ← Claude Code's WebSearch request, answered from the SDK's own search (PURE)
 │   ├── messages.ts            ← Content normalization, message parsing
 │   ├── replay.ts              ← Pure rendering of assistant calls and tool results for SDK replay
 │   ├── types.ts               ← ProxyConfig, ProxyInstance, ProxyServer types

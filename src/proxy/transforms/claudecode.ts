@@ -2,6 +2,9 @@ import type { Transform, RequestContext } from "../transform"
 import { extractFileChangesFromBash, type FileChange } from "../fileChanges"
 import { BLOCKED_BUILTIN_TOOLS, CLAUDE_CODE_ONLY_TOOLS, ALLOWED_MCP_TOOLS } from "../tools"
 import { resolvePassthrough } from "../../env"
+import { SDK_WEB_SEARCH_TOOL, isWebSearchRequest, limitWebSearchInput, webSearchDomains } from "../webSearch"
+
+const exceptWebSearch = (tools: readonly string[]): string[] => tools.filter(tool => tool !== SDK_WEB_SEARCH_TOOL)
 
 /**
  * Claude Code transform — supplies the SDK tool config at request time.
@@ -23,6 +26,36 @@ export const claudeCodeTransforms: Transform[] = [
     adapters: ["claude-code"],
 
     onRequest(ctx: RequestContext): RequestContext {
+      // WebSearch's own request: the SDK runs the search, and only that tool.
+      if (isWebSearchRequest(ctx.body)) {
+        const domains = webSearchDomains(ctx.body)
+        return {
+          ...ctx,
+          blockedTools: exceptWebSearch(BLOCKED_BUILTIN_TOOLS),
+          incompatibleTools: exceptWebSearch(CLAUDE_CODE_ONLY_TOOLS),
+          allowedMcpTools: [SDK_WEB_SEARCH_TOOL],
+          coreToolNames: [],
+          passthrough: false,
+          prefersStreaming: false,
+          hidesInternalTools: true,
+          runsClientWebSearch: true,
+          supportsThinking: false,
+          shouldTrackFileChanges: false,
+          sdkHooks: {
+            PreToolUse: [{
+              matcher: SDK_WEB_SEARCH_TOOL,
+              hooks: [async (input: { tool_input?: unknown }) => ({
+                hookSpecificOutput: {
+                  hookEventName: "PreToolUse" as const,
+                  permissionDecision: "allow" as const,
+                  updatedInput: limitWebSearchInput(input.tool_input, domains),
+                },
+              })],
+            }],
+          },
+        }
+      }
+
       const extractFileChangesFromToolUse = (toolName: string, toolInput: unknown): FileChange[] => {
         const input = toolInput as Record<string, unknown> | null | undefined
         const filePath = input?.file_path ?? input?.filePath ?? input?.path

@@ -405,6 +405,63 @@ describe("Integration: native server tools fail fast", () => {
     expect(body.error.message).toContain("ANTHROPIC_API_KEY")
   })
 
+  // The request Claude Code 2.1.358 sends for its WebSearch tool.
+  const claudeCodeSearch = (stream: boolean) => ({
+    model: "claude-sonnet-4-5",
+    max_tokens: 1024,
+    stream,
+    system: [{ type: "text", text: "You run a web search for another Claude model. Search once." }],
+    messages: [{ role: "user", content: [{ type: "text", text: "Perform a web search for the query: node release" }] }],
+    tools: [{ type: "web_search_20250305", name: "web_search", allowed_domains: ["nodejs.org"], max_uses: 8 }],
+    tool_choice: { type: "auto" },
+    metadata: { user_id: JSON.stringify({ device_id: "d", account_uuid: "", session_id: "1b2b21f1-bc89-4994-afb2-b3628a87feba" }) },
+  })
+  const searchTurn = () => [
+    assistantMessage([
+      { type: "thinking", thinking: "Search.", signature: "sig" },
+      { type: "tool_use", id: "toolu_1", name: "WebSearch", input: { query: "node release" } },
+    ]),
+    {
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "Links" }] },
+      tool_use_result: { query: "node release", results: [{ tool_use_id: "s", content: [{ title: "Node", url: "https://nodejs.org" }] }] },
+    },
+    assistantMessage([{ type: "text", text: "Node 26 is out." }]),
+  ]
+
+  it("runs Claude Code's own search in the SDK, even in passthrough, and streams native search blocks", async () => {
+    process.env.MERIDIAN_PASSTHROUGH = "1"
+    mockMessages = searchTurn()
+    const response = await postAs(app, "claude-code", claudeCodeSearch(true))
+    expect(response.status).toBe(200)
+    expect(response.headers.get("content-type")).toContain("text/event-stream")
+    const starts = parseSSE(await response.text()).filter(({ event }) => event === "content_block_start")
+    expect(starts.map(({ data }) => (data as { content_block: { type: string } }).content_block.type))
+      .toEqual(["server_tool_use", "web_search_tool_result", "text"])
+    expect(JSON.stringify(starts[1]!.data)).toContain("https://nodejs.org")
+
+    const options = capturedQueryParams.options
+    expect(options.allowedTools).toEqual(["WebSearch"])
+    expect(options.disallowedTools).not.toContain("WebSearch")
+    for (const tool of ["Bash", "Read", "Write", "WebFetch"]) expect(options.disallowedTools).toContain(tool)
+    const hook = options.hooks.PreToolUse.find((entry: { matcher?: string }) => entry.matcher === "WebSearch").hooks[0]
+    expect((await hook({ tool_input: { query: "q" } })).hookSpecificOutput.updatedInput)
+      .toEqual({ query: "q", allowed_domains: ["nodejs.org"] })
+  })
+
+  it("answers an unstreamed Claude Code search as JSON", async () => {
+    mockMessages = searchTurn()
+    const response = await postAs(app, "claude-code", claudeCodeSearch(false))
+    const body = await response.json() as { content: Array<{ type: string }> }
+    expect(body.content.map(({ type }) => type)).toEqual(["server_tool_use", "web_search_tool_result", "text"])
+  })
+
+  it("still rejects a Claude Code request that mixes the search with other tools", async () => {
+    const request = claudeCodeSearch(false)
+    const response = await postAs(app, "claude-code", { ...request, tools: [...request.tools, { name: "Read", input_schema: { type: "object" } }] })
+    expect(response.status).toBe(400)
+  })
+
   it("does not reject ordinary custom/passthrough tools", async () => {
     mockMessages = [assistantMessage([{ type: "text", text: "ok" }])]
 

@@ -111,6 +111,13 @@ export interface AgentIdentity {
   isAuxiliaryRequest?(c: Context, body?: unknown): boolean
 
   /**
+   * The client's own web search tool sends a request carrying only Anthropic's
+   * native `web_search_*` tool. When true, the SDK runs that search (see
+   * webSearch.ts); otherwise such a request is refused.
+   */
+  readonly runsClientWebSearch?: boolean
+
+  /**
    * True when this client's auxiliary requests send the conversation's own
    * system prompt and tools. One that adds only the turn in flight and a side
    * prompt to the stored session is then resumed as an unpublished fork of the
