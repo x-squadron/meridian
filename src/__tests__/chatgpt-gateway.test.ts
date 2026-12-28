@@ -221,6 +221,28 @@ describe("ChatGPT gateway routing", () => {
     expect(metric).toMatchObject({ adapter: "chatgpt", requestModel: "gpt-6-luna", status: 200, isPassthrough: true, inputTokens: 40, cacheReadInputTokens: 10, outputTokens: 5 })
   })
 
+  it("records a turn under the caller's x-request-id, served or failed, and under its own id without one", async () => {
+    writePool([account(0)])
+    const { app } = await server("follow-external")
+    const send = async (id?: string) => {
+      const request = responses(LUNA)
+      if (id) request.headers.set("x-request-id", id)
+      await (await app.fetch(request)).text()
+    }
+    // The same id twice at once: a caller may reuse one, and each turn keeps its own row.
+    await Promise.all([send("gate-1"), send("gate-1")])
+    await send()
+    respond = () => new Response(JSON.stringify({ detail: "bad" }), { status: 400, headers: { "content-type": "application/json" } })
+    await send("gate-2")
+    const rows = telemetryStore.getRecent({ limit: 10 }).map(m => ({ id: m.requestId, status: m.status, model: m.requestModel })).reverse()
+    expect(rows).toEqual([
+      { id: "gate-1", status: 200, model: "gpt-6-luna" },
+      { id: "gate-1", status: 200, model: "gpt-6-luna" },
+      { id: expect.stringMatching(/^[0-9a-f-]{36}$/), status: 200, model: "gpt-6-luna" },
+      { id: "gate-2", status: 400, model: "gpt-6-luna" },
+    ])
+  })
+
   it("aggregates the stream for a client that did not ask to stream", async () => {
     writePool([account(0)])
     const { app } = await server("follow-external")

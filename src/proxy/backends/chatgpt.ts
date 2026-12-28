@@ -57,6 +57,8 @@ export interface ChatGptAttempt {
 /** One per client turn, success or failure. Carries no credential. */
 export interface ChatGptTurnEvent extends Partial<ChatGptDispatchDiagnostic> {
   requestId: string
+  /** The caller's `x-request-id`: what telemetry records, so a caller can find its own request. Not unique, so never a key here. */
+  clientRequestId?: string
   startedAt: number
   requestModel: string | null
   /** The model the provider says answered, when it said. */
@@ -358,6 +360,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       if (!parsed) return errorResponse(400, "invalid_request_error", "Request body must be a JSON object")
 
       const model = typeof parsed.model === "string" ? parsed.model : undefined
+      const clientRequestId = inbound.headers.get("x-request-id") || undefined
       const requestSource = inbound.headers.get("x-meridian-source")?.slice(0, 64) || undefined
       const turn: ChatGptTurnInfo = { requestId, model, body: parsed, headers: inbound.headers }
       // An image request goes as the client wrote it: the Responses
@@ -372,7 +375,7 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
           requestId, startedAt, requestModel: model ?? null, model: model ?? null, seat: null,
           stream: adapted.clientWantsStream, adaptations: adapted.applied, attempts,
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
-          reasoningSummaryEvents: 0, ...(requestSource ? { requestSource } : {}), ...fields,
+          reasoningSummaryEvents: 0, ...(clientRequestId ? { clientRequestId } : {}), ...(requestSource ? { requestSource } : {}), ...fields,
         })
       }
       const fail = (response: Response, error: string) => {
