@@ -301,3 +301,35 @@ describe("queue telemetry under cancellation", () => {
     }
   })
 })
+
+describe("a stream its client stopped", () => {
+  async function stopMidStream(requestId: string, message: string) {
+    const proxy = createProxyServer({ silent: true })
+    const client = new AbortController()
+    const index = controls.length
+    const response = await proxy.app.fetch(new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-meridian-agent": "claude-code", "x-request-id": requestId },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-5", max_tokens: 64, stream: true,
+        messages: [{ role: "user", content: message }],
+        metadata: { user_id: JSON.stringify({ session_id: crypto.randomUUID() }) },
+      }),
+      signal: client.signal,
+    }))
+    const body = response.text().catch(() => "")
+    const control = await waitForControl(index)
+    client.abort()
+    control.release()
+    await body
+    return metricFor(requestId)
+  }
+
+  it("is recorded as cancelled, not as a server error", async () => {
+    const metric = await stopMidStream("client-stop-1", "stop me")
+    expect(metric).toBeDefined()
+    expect(metric!.mode).toBe("stream")
+    expect(metric!.status).toBe(499)
+    expect(metric!.error).toBe("request_cancelled")
+  })
+})

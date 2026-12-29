@@ -43,6 +43,28 @@ export function isClientStop(cause: RequestAbortCause | "none"): boolean {
   return cause === "client_abort" || cause === "stream_cancel"
 }
 
+export interface RequestFailure {
+  status: number
+  type: string
+  message: string
+}
+
+export const REQUEST_CANCELLED: Readonly<RequestFailure> = {
+  status: 499,
+  type: "request_cancelled",
+  message: "The request was cancelled",
+}
+
+/**
+ * The failure to report for a turn that ended with `failure`. A client stop
+ * surfaces as whatever error the teardown happened to raise, which classifies
+ * as a generic `api_error`; it is a cancellation. A specific failure, such as a
+ * rate limit, is kept: it happened whether or not the client also left.
+ */
+export function failureAfterAbort(failure: RequestFailure, cause: RequestAbortCause | "none"): RequestFailure {
+  return failure.type === "api_error" && isClientStop(cause) ? REQUEST_CANCELLED : failure
+}
+
 export interface AbortCauseSnapshot {
   /** First classified cause; "none" when the observed signal never aborted. */
   cause: RequestAbortCause | "none"

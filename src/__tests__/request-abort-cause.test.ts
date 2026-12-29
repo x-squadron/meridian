@@ -8,7 +8,7 @@
  * incident — it is NOT proof that no CLI-internal abort occurred).
  */
 import { describe, expect, test } from "bun:test"
-import { isClientStop, linkRequestAbort } from "../proxy/requestAbort"
+import { failureAfterAbort, isClientStop, linkRequestAbort, REQUEST_CANCELLED } from "../proxy/requestAbort"
 
 describe("linkRequestAbort cause registry", () => {
   test("no abort — snapshot reports cause none, aborted false", () => {
@@ -150,5 +150,25 @@ describe("isClientStop", () => {
     for (const cause of ["session_watchdog", "process_shutdown", "subtree_cancel", "passthrough_single_step", "unknown_abort", "none"] as const) {
       expect(isClientStop(cause)).toBe(false)
     }
+  })
+})
+
+describe("failureAfterAbort", () => {
+  const generic = { status: 500, type: "api_error", message: "boom" }
+
+  test("a generic failure after the client stopped is a cancellation", () => {
+    expect(failureAfterAbort(generic, "client_abort")).toEqual(REQUEST_CANCELLED)
+    expect(failureAfterAbort(generic, "stream_cancel")).toEqual(REQUEST_CANCELLED)
+  })
+
+  test("a failure the client did not cause stays an error", () => {
+    for (const cause of ["none", "unknown_abort", "session_watchdog", "process_shutdown"] as const) {
+      expect(failureAfterAbort(generic, cause)).toBe(generic)
+    }
+  })
+
+  test("a specific failure is kept even when the client also left", () => {
+    const limited = { status: 429, type: "rate_limit_error", message: "limit" }
+    expect(failureAfterAbort(limited, "client_abort")).toBe(limited)
   })
 })
