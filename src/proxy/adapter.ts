@@ -5,6 +5,7 @@
  * different calling agents (OpenCode, Claude Code, custom agents).
  */
 
+import { createHash } from "node:crypto"
 import type { Context } from "hono"
 import type { SettingSource } from "@anthropic-ai/claude-agent-sdk"
 
@@ -234,6 +235,27 @@ export function rootSessionIdOf(
   body?: unknown,
 ): string | undefined {
   return adapter.getRootSessionId?.(c, body) ?? adapter.getSessionId(c, body)
+}
+
+/**
+ * The request line's name for the conversation a request belongs to, and for
+ * the subagent that sent it: ` conversation=1a2b3c4d subagent=5e6f7a8b`.
+ *
+ * `session=` names an SDK session, which changes whenever a history is
+ * replayed, so it cannot tell a conversation that started over from a new one.
+ * These stay the same for as long as the client keeps its own ids. They are
+ * digests: a client's id can be anything, and the log never needs it.
+ */
+export function conversationLogFields(
+  adapter: Pick<AgentIdentity, "getSessionId" | "getRootSessionId">,
+  c: Context,
+  body?: unknown,
+): string {
+  const name = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 8)
+  const root = rootSessionIdOf(adapter, c, body)
+  if (!root) return ""
+  const own = adapter.getSessionId(c, body)
+  return ` conversation=${name(root)}${own && own !== root ? ` subagent=${name(own)}` : ""}`
 }
 
 /**

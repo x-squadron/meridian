@@ -235,6 +235,42 @@ describe("divergence reason on the request line", () => {
     expect(warnings()).toHaveLength(0)
   })
 
+  it("names the conversation and the subagent, the same over a restart", async () => {
+    const app = createTestApp()
+    const names = async (session: string, agent?: string, content = "read the config") => {
+      const body = {
+        ...TURN_1,
+        messages: [{ role: "user", content }],
+        tools: [{ name: "read", description: "", input_schema: { type: "object" } }],
+        metadata: { user_id: JSON.stringify({ session_id: session }) },
+      }
+      await (await post(app, body, { "user-agent": "claude-cli/2.1.358", ...(agent ? { "x-claude-code-agent-id": agent } : {}) })).json()
+      const line = lastRequestLine()
+      expect(line).not.toContain(session)
+      return [/ conversation=([\da-f]{8}) /.exec(line)?.[1], / subagent=([\da-f]{8}) /.exec(line)?.[1]]
+    }
+    const [conversation, none] = await names("named-session")
+    expect(conversation).toBeDefined()
+    expect(none).toBeUndefined()
+    // An unrelated history opens a new SDK session: the conversation keeps its name.
+    expect(await names("named-session", undefined, "something else entirely")).toEqual([conversation, undefined])
+    expect(lastRequestLine()).toContain("session=new")
+
+    const [parent, first] = await names("named-session", "a2656b86bfcb5c8cb")
+    const [, second] = await names("named-session", "b7711c02aa90d3e10")
+    expect(parent).toBe(conversation)
+    expect(first).toBeDefined()
+    expect(second).toBeDefined()
+    expect(first).not.toBe(second)
+    expect((await names("other-session"))[0]).not.toBe(conversation)
+  })
+
+  it("names no conversation for a client without a session id", async () => {
+    const app = createTestApp()
+    await post(app, TURN_1, { "x-meridian-agent": "pi" })
+    expect(lastRequestLine()).not.toContain("conversation=")
+  })
+
   it("names a headerless fork source, which is a different bypass", async () => {
     const app = createTestApp()
     await post(app, TURN_1, { "x-meridian-source": "fork-memory-extract" })
