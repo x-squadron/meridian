@@ -318,7 +318,7 @@ function parseCodexTurnMetadata(value: unknown): CodexTurnMetadata | undefined {
   }
 }
 
-function codexTurnMetadataFromBody(body: ResponsesRequest): unknown {
+function codexTurnMetadataFromBody(body: Readonly<Record<string, unknown>>): unknown {
   const metadata = body.client_metadata
   if (!metadata || typeof metadata !== "object") return undefined
   return (metadata as Record<string, unknown>)[CODEX_TURN_METADATA]
@@ -378,6 +378,30 @@ export function resolveCodexThreadIdentity(
 
   return identity
 }
+
+/** Where a request stands for the person: their conversation, and what beside it sent the request. */
+export interface CodexConversation {
+  /** The thread the user drives: this one, or the parent whose `prompt_cache_key` a spawned one was handed. */
+  conversation: string | undefined
+  /** This thread, when another one spawned it. */
+  subagent: string | undefined
+  /** What a side request is for (`compact`, `title`, ...). Absent on a turn. */
+  sideKind: string | undefined
+}
+
+/** The same metadata as `resolveCodexThreadIdentity`, read to follow a conversation in the log rather than to resume it. */
+export function resolveCodexConversation(body: Readonly<Record<string, unknown>>, metadataHeader?: string): CodexConversation {
+  const metadata = parseCodexTurnMetadata(metadataHeader)
+    ?? parseCodexTurnMetadata(codexTurnMetadataFromBody(body))
+  const cacheKey = nonEmptyString(body.prompt_cache_key)
+  const thread = nonEmptyString(metadata?.thread_id) ?? cacheKey
+  const conversation = cacheKey ?? thread
+  const source = nonEmptyString(metadata?.thread_source)
+  const kind = nonEmptyString(metadata?.request_kind)
+  const spawned = thread !== conversation || (source !== undefined && source !== "user")
+  return { conversation, subagent: spawned ? thread : undefined, sideKind: kind && kind !== CODEX_TURN_KIND ? codexTag(kind) : undefined }
+}
+
 // ---------------------------------------------------------------------------
 // Request translation: Responses → Anthropic
 // ---------------------------------------------------------------------------

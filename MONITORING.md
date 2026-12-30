@@ -169,7 +169,7 @@ Thresholds come from [`src/proxy/tokenHealth.ts`](src/proxy/tokenHealth.ts):
 
 These are investigation signals, not proof of cache corruption. Alerts appear in stderr as `TOKEN WARN` / `TOKEN ALERT`, in the dashboard's token logs, and at `/telemetry/logs?category=token`. Meridian currently exposes these in logs and the web UI; it does not send native desktop notifications.
 
-Each request also logs one line under `/telemetry/logs?category=session`. Its `session=` is the SDK session it resumed, which changes when a history has to be replayed. `conversation=` and `subagent=` are short digests of the client's own ids, so they stay the same: use them to follow one conversation, or to tell a subagent's requests from its parent's. They are absent when the client sends no session id.
+Each request also logs one line under `/telemetry/logs?category=session`. Its `session=` is the SDK session it resumed, which changes when a history has to be replayed. `conversation=` and `subagent=` are short digests of the client's own ids, so they stay the same: use them to follow one conversation, or to tell a subagent's requests from its parent's. They are absent when the client sends no session id. A ChatGPT turn logs its line when it ends, without `session=`; there, `side=` names what a Codex side request is for, such as `compact`.
 
 For malformed or undelivered responses, inspect the dashboard's **Envelope** card and correlate its diagnostic events with the request ID. Silent-turn and upstream-idle events help distinguish empty responses, stalls, and client cancellation from successful completion.
 

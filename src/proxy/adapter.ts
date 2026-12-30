@@ -246,16 +246,20 @@ export function rootSessionIdOf(
  * These stay the same for as long as the client keeps its own ids. They are
  * digests: a client's id can be anything, and the log never needs it.
  */
+export function conversationFields(conversation: string | undefined, subagent?: string): string {
+  const name = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 8)
+  return conversation ? ` conversation=${name(conversation)}${subagent ? ` subagent=${name(subagent)}` : ""}` : ""
+}
+
+/** `conversationFields` for a request an adapter identifies: a key of its own under the root is a subagent's. */
 export function conversationLogFields(
   adapter: Pick<AgentIdentity, "getSessionId" | "getRootSessionId">,
   c: Context,
   body?: unknown,
 ): string {
-  const name = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 8)
   const root = rootSessionIdOf(adapter, c, body)
-  if (!root) return ""
   const own = adapter.getSessionId(c, body)
-  return ` conversation=${name(root)}${own && own !== root ? ` subagent=${name(own)}` : ""}`
+  return conversationFields(root, own === root ? undefined : own)
 }
 
 /**
