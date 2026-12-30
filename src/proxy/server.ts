@@ -40,7 +40,7 @@ import { rateLimitStore } from "./rateLimitStore"
 import { guardUpstreamIdle, UpstreamIdleError, type LateIdleDeadline } from "./streamIdleGuard"
 import { IdleStallCeilingError, IdleStallTracker, idleStallRequestKey } from "./idleStallCeiling"
 import { resolveSessionGcLimits } from "./sessionGcLimits"
-import { isClientStop, linkRequestAbort, type RequestAbortLink } from "./requestAbort"
+import { failureAfterAbort, isClientStop, linkRequestAbort, REQUEST_CANCELLED, type RequestAbortLink } from "./requestAbort"
 import { processSessionTree, truncateSessionKey, type SessionTreeRegistration } from "./sessionTree"
 import {
   CacheKeepaliveScheduler,
@@ -9290,7 +9290,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 })
                 streamErr = { status: verdict.status, type: verdict.type, message: verdict.message }
               } else {
-                streamErr = classifyBookkeepingFailure(error, errMsg, model)
+                streamErr = failureAfterAbort(
+                  classifyBookkeepingFailure(error, errMsg, model),
+                  requestAbort.abortSnapshot().cause,
+                )
               }
               // Failure events mean the turn did not recover; recovered capped
               // turns log upstream.completed. Finally also covers publication
@@ -10134,7 +10137,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
         // Detect specific error types and return helpful messages
         const classified = requestAbort.controller.signal.aborted
-          ? { status: 499, type: "request_cancelled", message: "The request was cancelled" }
+          ? REQUEST_CANCELLED
           : error instanceof IdleStallCeilingError
             ? error.verdict
             : error instanceof UnparseableToolJsonError
