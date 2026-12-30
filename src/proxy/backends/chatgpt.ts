@@ -32,6 +32,7 @@ import { chatGptFetchDiagnostic, type ChatGptDispatchDiagnostic } from "../chatg
 import { buildCodexImagesRequest, buildCodexRequest } from "../chatgpt/request"
 import { isModelRefusal, sniffChatGptFailure, type ChatGptFailureKind } from "../chatgpt/stream"
 import { aggregateResponsesStream, tapResponsesStream, type ChatGptUsage, type TapSummary } from "../chatgpt/tap"
+import { resolveCodexConversation, type CodexConversation } from "../openaiResponses"
 import { chatGptCooldownUntil, chatGptCreditsFromHeaders, chatGptRateLimitFromHeaders, creditsCanServe, type ChatGptRateLimit } from "../chatgpt/windows"
 import type { CodexCredits, CodexUsageWindow } from "../codex/types"
 import type { ChatGptCreditsPolicy, ChatGptFreeSeatOrder } from "../chatgpt/features"
@@ -74,6 +75,10 @@ export interface ChatGptTurnEvent extends Partial<ChatGptDispatchDiagnostic> {
   error: string | null
   reasoningSummaryEvents: number
   requestSource?: string
+  /** The conversation the client says this turn belongs to. Client ids: digest them before writing them anywhere. */
+  thread: CodexConversation
+  /** How many tools the client offered. */
+  toolCount: number
   /** Set when the seat served with its plan quota spent, paying with Codex credits. */
   servedOnCredits?: boolean
 }
@@ -369,13 +374,15 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
         ? { body: parsed, clientWantsStream: parsed.stream === true, applied: [] }
         : adaptResponsesBody(parsed, { reasoningSummary: options.reasoningSummary?.() })
       const attempts: ChatGptAttempt[] = []
+      const thread = resolveCodexConversation(parsed, inbound.headers.get("x-codex-turn-metadata") ?? undefined)
+      const toolCount = Array.isArray(parsed.tools) ? parsed.tools.length : 0
 
       const report = (fields: Partial<ChatGptTurnEvent> & { status: number }) => {
         hooks?.onTurn?.({
           requestId, startedAt, requestModel: model ?? null, model: model ?? null, seat: null,
           stream: adapted.clientWantsStream, adaptations: adapted.applied, attempts,
           usage: null, ttfbMs: null, durationMs: now() - startedAt, error: null,
-          reasoningSummaryEvents: 0, ...(clientRequestId ? { clientRequestId } : {}), ...(requestSource ? { requestSource } : {}), ...fields,
+          reasoningSummaryEvents: 0, thread, toolCount, ...(clientRequestId ? { clientRequestId } : {}), ...(requestSource ? { requestSource } : {}), ...fields,
         })
       }
       const fail = (response: Response, error: string) => {

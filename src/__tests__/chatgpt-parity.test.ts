@@ -204,7 +204,8 @@ describe("Max Budget", () => {
 function turnEvent(overrides: Partial<ChatGptTurnEvent> = {}): ChatGptTurnEvent {
   return {
     requestId: "r", startedAt: 0, requestModel: "gpt-5.6-sol", model: "gpt-5.6-sol", seat: "seat", status: 200, stream: true,
-    adaptations: [], attempts: [], usage: null, ttfbMs: null, durationMs: 1, error: null, reasoningSummaryEvents: 0, ...overrides,
+    adaptations: [], attempts: [], usage: null, ttfbMs: null, durationMs: 1, error: null, reasoningSummaryEvents: 0,
+    thread: { conversation: undefined, subagent: undefined, sideKind: undefined }, toolCount: 0, ...overrides,
   }
 }
 

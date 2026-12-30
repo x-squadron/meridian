@@ -36,7 +36,7 @@ process.env.CLAUDE_PROXY_SESSION_DIR = sessionDir
 delete process.env.MERIDIAN_API_KEY
 
 const { createProxyServer, clearSessionCache } = await import("../proxy/server")
-const { telemetryStore } = await import("../telemetry")
+const { diagnosticLog, telemetryStore } = await import("../telemetry")
 const { __setFetchOAuthUsageOverride, resetOAuthUsageCache } = await import("../proxy/oauthUsage")
 const { getSetting, saveSettings } = await import("../settings")
 const { resetCodexUsageCache } = await import("../proxy/codex/service")
@@ -241,6 +241,32 @@ describe("ChatGPT gateway routing", () => {
       { id: expect.stringMatching(/^[0-9a-f-]{36}$/), status: 200, model: "gpt-6-luna" },
       { id: "gate-2", status: 400, model: "gpt-6-luna" },
     ])
+  })
+
+  it("logs which conversation and subagent a turn belongs to, without the client's ids", async () => {
+    writePool([account(0)])
+    const { app } = await server("follow-external")
+    const line = async (id: string, body: Record<string, unknown>, metadata?: Record<string, string>) => {
+      const request = responses({ ...LUNA, ...body })
+      request.headers.set("x-request-id", id)
+      if (metadata) request.headers.set("x-codex-turn-metadata", JSON.stringify(metadata))
+      await (await app.fetch(request)).text()
+      const entry = diagnosticLog.getRecent({ category: "session" }).find(log => log.requestId === id)
+      return entry?.message ?? ""
+    }
+    const names = (message: string) => [/ conversation=([\da-f]{8})\b/.exec(message)?.[1], / subagent=([\da-f]{8})\b/.exec(message)?.[1]]
+    const turn = await line("log-1", { prompt_cache_key: "thread-one", tools: [{ type: "function", name: "shell" }] }, { thread_id: "thread-one", thread_source: "user", request_kind: "turn" })
+    expect(turn).toMatch(/^log-1 adapter=chatgpt profile=\S+ model=gpt-6-luna stream=\w+ tools=1 conversation=[\da-f]{8}$/)
+    const [conversation] = names(turn)
+
+    const spawned = await line("log-2", { prompt_cache_key: "thread-one" }, { thread_id: "thread-two", thread_source: "subagent", request_kind: "turn" })
+    expect(names(spawned)).toEqual([conversation, expect.any(String)])
+    const compact = await line("log-3", { prompt_cache_key: "thread-one" }, { thread_id: "thread-one", request_kind: "compact" })
+    expect(compact).toContain(" side=compact ")
+    expect(names(compact)).toEqual([conversation, undefined])
+    expect(names(await line("log-4", { prompt_cache_key: "thread-one" }))).toEqual([conversation, undefined])
+    expect(names(await line("log-5", { prompt_cache_key: undefined }))).toEqual([undefined, undefined])
+    for (const message of [turn, spawned, compact]) expect(message).not.toMatch(/thread-(one|two)/)
   })
 
   it("aggregates the stream for a client that did not ask to stream", async () => {
